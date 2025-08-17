@@ -1,0 +1,455 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+import re
+from typing import Dict, List, Literal, Tuple, Optional, DefaultDict
+from collections import defaultdict
+from uuid import NAMESPACE_URL, uuid5
+
+import requests
+from bs4 import BeautifulSoup
+from weaviate.collections.classes.grpc import MetadataQuery, HybridFusion
+from weaviate.classes.query import Filter
+
+from .settings import Settings
+from .weaviate_client import get_client
+from .weaviate_schema import ensure_collections, ABSTRACT_COLLECTION, SECTION_COLLECTION
+from .embeddings import get_embedding_model
+from langchain_weaviate.vectorstores import WeaviateVectorStore
+from .latex_parser import fetch_and_parse_latex_sections
+
+
+def _abs_uuid(arxiv_id: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"arxiv:{arxiv_id}"))
+
+
+def _sec_uuid(arxiv_id: str, version: str, anchor: str, idx: int) -> str:
+    key = f"arxiv:{arxiv_id}#{version}:{anchor}:{idx}"
+    return str(uuid5(NAMESPACE_URL, key))
+
+
+@dataclass
+class AbstractHit:
+    arxiv_id: str
+    title: str
+    html_url: str
+    version: str
+    score: float | None
+
+
+@dataclass
+class SectionHit:
+    arxiv_id: str
+    section_path: str
+    html_anchor: str
+    text: str
+    version: str
+    score: float | None
+    html_url: str
+
+
+def hybrid_search_abstracts(
+    settings: Settings,
+    query: str,
+    *,
+    limit: int = 30,
+    alpha: float = 0.5,
+    fusion: Literal["relative", "ranked"] = "relative",
+) -> List[AbstractHit]:
+    client = get_client(settings)
+    try:
+        ensure_collections(client)
+        abstracts = client.collections.get(ABSTRACT_COLLECTION)
+        # Weaviate collection is configured with external vectors (no server vectorizer),
+        # so provide a client-side vector for the query.
+        embedding = get_embedding_model(settings.openai_api_key)
+        query_vec = embedding.embed_query(query)
+        fusion_type = (
+            HybridFusion.RELATIVE_SCORE if fusion == "relative" else HybridFusion.RANKED
+        )
+        res = abstracts.query.hybrid(
+            query=query,
+            alpha=alpha,
+            vector=query_vec,
+            limit=limit,
+            query_properties=["title", "abstract"],
+            fusion_type=fusion_type,
+            return_metadata=MetadataQuery(score=True),
+            return_properties=[
+                "arxiv_id",
+                "title",
+                "html_url",
+                "version",
+            ],
+        )
+        hits: List[AbstractHit] = []
+        for obj in res.objects:
+            props = obj.properties or {}
+            hits.append(
+                AbstractHit(
+                    arxiv_id=str(props.get("arxiv_id", "")),
+                    title=str(props.get("title", "")),
+                    html_url=str(props.get("html_url", "")),
+                    version=str(props.get("version", "")),
+                    score=getattr(obj.metadata, "score", None),
+                )
+            )
+        return hits
+    finally:
+        client.close()
+
+
+def hybrid_search_sections(
+    settings: Settings,
+    query: str,
+    *,
+    arxiv_ids: List[str],
+    limit: int = 20,
+    alpha: float = 0.5,
+    fusion: Literal["relative", "ranked"] = "relative",
+) -> List[SectionHit]:
+    client = get_client(settings)
+    try:
+        ensure_collections(client)
+        sections = client.collections.get(SECTION_COLLECTION)
+        embedding = get_embedding_model(settings.openai_api_key)
+        query_vec = embedding.embed_query(query)
+        fusion_type = (
+            HybridFusion.RELATIVE_SCORE if fusion == "relative" else HybridFusion.RANKED
+        )
+        filt = Filter.by_property("arxiv_id").contains_any(arxiv_ids)
+        res = sections.query.hybrid(
+            query=query,
+            alpha=alpha,
+            vector=query_vec,
+            query_properties=["text", "section_path"],
+            fusion_type=fusion_type,
+            filters=filt,
+            limit=limit,
+            return_metadata=MetadataQuery(score=True),
+            return_properties=[
+                "arxiv_id",
+                "section_path",
+                "html_anchor",
+                "text",
+                "version",
+            ],
+        )
+        hits: List[SectionHit] = []
+        for obj in res.objects:
+            p = obj.properties or {}
+            aid = str(p.get("arxiv_id", ""))
+            version = str(p.get("version", ""))
+            hits.append(
+                SectionHit(
+                    arxiv_id=aid,
+                    section_path=str(p.get("section_path", "")),
+                    html_anchor=str(p.get("html_anchor", "")),
+                    text=str(p.get("text", "")),
+                    version=version,
+                    score=getattr(obj.metadata, "score", None),
+                    html_url=f"https://arxiv.org/html/{aid}",
+                )
+            )
+        return hits
+    finally:
+        client.close()
+
+
+def _extract_sections(html: str) -> List[Tuple[str, str, str]]:
+    """Return list of (anchor, section_title, text) from arXiv HTML.
+
+    - Looks for <section id^='S-'>; uses first header tag inside as title.
+    - Falls back to h2/h3 groups if needed.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    sections = []
+    # Primary: <section id="S-...">
+    for sec in soup.select("section[id^='S-']"):
+        anchor = f"#{sec.get('id')}" if sec.get("id") else ""
+        header = sec.find(["h1", "h2", "h3", "h4", "h5", "h6"]) or sec.find("header")
+        title = header.get_text(strip=True) if header else ""
+        text = sec.get_text(" ", strip=True)
+        sections.append((anchor, title, text))
+
+    # Fallback: use h2/h3 as boundaries if no <section> tags
+    if not sections:
+        headers = soup.find_all(["h2", "h3"])  # typical for arXiv converted HTML
+        for h in headers:
+            # collect text until next header sibling
+            title = h.get_text(strip=True)
+            anchor = f"#{h.get('id')}" if h.get("id") else ""
+            texts = []
+            for sib in h.next_siblings:
+                if getattr(sib, "name", None) in ["h2", "h3"]:
+                    break
+                if getattr(sib, "get_text", None):
+                    texts.append(sib.get_text(" ", strip=True))
+            text = " ".join(t for t in texts if t)
+            if title or text:
+                sections.append((anchor, title, text))
+    return sections
+
+
+def _split_into_chunks(text: str, max_words: int = 1000, overlap: int = 120) -> List[str]:
+    words = text.split()
+    chunks = []
+    i = 0
+    n = len(words)
+    if n <= max_words:
+        return [text]
+    while i < n:
+        chunk = words[i : i + max_words]
+        chunks.append(" ".join(chunk))
+        if i + max_words >= n:
+            break
+        i += max(1, max_words - overlap)
+    return chunks
+
+
+def _is_references_heading(title: str) -> bool:
+    t = (title or "").strip().lower()
+    return t.startswith("references") or t.startswith("bibliography")
+
+
+def _cut_after_references(
+    sections: List[Tuple[str, str, str]]
+) -> List[Tuple[str, str, str]]:
+    """Remove the References section and anything that follows it.
+
+    Sections are tuples: (anchor, title, text).
+    """
+    cut_idx = None
+    for i, (_, title, _) in enumerate(sections):
+        if _is_references_heading(title):
+            cut_idx = i
+            break
+    if cut_idx is None:
+        return sections
+    # Exclude the references section itself and anything after it
+    return sections[:cut_idx]
+
+
+def _is_appendix_heading(title: str) -> bool:
+    t = (title or "").strip().lower()
+    return (
+        t.startswith("appendix")
+        or t.startswith("appendices")
+        or t.startswith("supplementary")
+        or t.startswith("supplemental")
+        or t.startswith("supplement")
+    )
+
+
+def _normalize_heading(title: str) -> str:
+    t = (title or "").strip().lower()
+    # collapse multiple spaces and strip punctuation-like separators
+    t = re.sub(r"[\s\-_/]+", " ", t)
+    t = re.sub(r"[^a-z0-9 ]+", "", t)
+    return t.strip()
+
+
+_FLUFF_PREFIXES = [
+    # already cut by references handler, kept for safety if mis-ordered
+    "references",
+    "bibliography",
+    # appendices are filtered separately, but keep variants here too
+    "appendix",
+    "appendices",
+    # common non-technical tails
+    "acknowledgments",
+    "acknowledgements",
+    "acknowledgment",
+    "acknowledgement",
+    "funding",
+    "author contributions",
+    "competing interests",
+    "conflict of interest",
+    "conflicts of interest",
+    "ethics statement",
+    "ethical considerations",
+    "broader impact",
+    "broader impacts",
+    "impact statement",
+    "reproducibility statement",
+    "data availability",
+    "availability of data",
+    "code availability",
+    "supplementary material",
+    "supplementary materials",
+    "supplementary information",
+    "supplemental material",
+    "supplemental materials",
+    "supporting information",
+    "abbreviations",
+]
+
+
+def _is_fluff_heading(title: str) -> bool:
+    t = _normalize_heading(title)
+    return any(t.startswith(pfx) for pfx in _FLUFF_PREFIXES)
+
+
+def cache_sections_for_top_abstracts(
+    settings: Settings,
+    abstracts: List[AbstractHit],
+    *,
+    top_m: int = 8,
+    min_words: int = 60,
+    max_chunk_words: int = 1000,
+    chunk_overlap_words: int = 120,
+    collect_sections: bool = False,
+    max_collect_per_paper: Optional[int] = None,
+    parse_mode: str = "html",  # 'html' or 'latex'
+    skip_if_cached: bool = True,
+) -> Dict:
+    client = get_client(settings)
+    try:
+        ensure_collections(client)
+        embedding = get_embedding_model(settings.openai_api_key)
+        section_coll = client.collections.get(SECTION_COLLECTION)
+        abs_coll = client.collections.get(ABSTRACT_COLLECTION)
+
+        now_ts = time.time()
+        inserted = 0
+        processed = 0
+        errors: List[str] = []
+        collected: DefaultDict[str, List[Dict]] = defaultdict(list)
+
+        for hit in abstracts[:top_m]:
+            processed += 1
+            # Skip work if already cached
+            if skip_if_cached:
+                try:
+                    exists = abs_coll.query.fetch_objects(
+                        limit=1,
+                        filters=Filter.by_property("arxiv_id").equal(hit.arxiv_id),
+                        return_properties=["fulltext_ready"],
+                    )
+                    objs = getattr(exists, "objects", []) or []
+                    if objs:
+                        props = objs[0].properties or {}
+                        if props.get("fulltext_ready") is True:
+                            continue
+                except Exception:
+                    # If check fails, proceed with caching
+                    pass
+            try:
+                if parse_mode == "latex":
+                    sections = fetch_and_parse_latex_sections(
+                        hit.arxiv_id, user_agent=settings.arxiv_user_agent
+                    )
+                    if not sections:
+                        # fallback to HTML
+                        raise ValueError("latex parse empty; falling back to html")
+                else:
+                    raise ValueError("force_html")
+            except Exception:
+                # HTML fallback
+                try:
+                    resp = requests.get(
+                        hit.html_url,
+                        timeout=30,
+                        headers={"User-Agent": settings.arxiv_user_agent},
+                    )
+                    resp.raise_for_status()
+                    sections = _extract_sections(resp.text)
+                except Exception as e:
+                    errors.append(f"{hit.arxiv_id}: fetch/parse error: {e}")
+                    continue
+
+            # Drop references section and anything after it
+            sections = _cut_after_references(sections)
+            # Drop appendices and other non-technical fluff anywhere they appear
+            sections = [
+                s for s in sections if not (_is_appendix_heading(s[1]) or _is_fluff_heading(s[1]))
+            ]
+
+            texts: List[str] = []
+            metas: List[Dict] = []
+            ids: List[str] = []
+
+            for anchor, title, text in sections:
+                if not text:
+                    continue
+                # filter tiny fragments
+                if len(text.split()) < min_words:
+                    continue
+
+                # split long sections
+                for i, chunk in enumerate(
+                    _split_into_chunks(
+                        text, max_words=max_chunk_words, overlap=chunk_overlap_words
+                    )
+                ):
+                    sid = _sec_uuid(hit.arxiv_id, hit.version, anchor or "", i)
+                    texts.append(chunk)
+                    metas.append(
+                        {
+                            "arxiv_id": hit.arxiv_id,
+                            "section_path": title,
+                            "html_anchor": anchor,
+                            "version": hit.version,
+                            "last_access_ts": now_ts,
+                        }
+                    )
+                    ids.append(sid)
+                    if collect_sections:
+                        if max_collect_per_paper is None or len(collected[hit.arxiv_id]) < max_collect_per_paper:
+                            collected[hit.arxiv_id].append(
+                                {
+                                    "arxiv_id": hit.arxiv_id,
+                                    "section_path": title,
+                                    "html_anchor": anchor,
+                                    "text": chunk,
+                                    "version": hit.version,
+                                }
+                            )
+
+            if texts:
+                # Batch-embed documents and insert with vectors in one go
+                # Embed in moderate batches to respect rate limits
+                batch_size = 64
+                for i in range(0, len(texts), batch_size):
+                    chunk_texts = texts[i : i + batch_size]
+                    chunk_metas = metas[i : i + batch_size]
+                    chunk_ids = ids[i : i + batch_size]
+                    try:
+                        vectors = embedding.embed_documents(chunk_texts)
+                    except Exception as e:
+                        errors.append(f"{hit.arxiv_id}: embedding error: {e}")
+                        continue
+
+                    from weaviate.collections.classes.data import DataObject
+
+                    objects = []
+                    for t, m, uid, vec in zip(chunk_texts, chunk_metas, chunk_ids, vectors):
+                        props = dict(m)
+                        props["text"] = t
+                        objects.append(DataObject(properties=props, uuid=uid, vector=vec))
+
+                    try:
+                        section_coll.data.insert_many(objects)
+                        inserted += len(objects)
+                    except Exception as e:
+                        errors.append(f"{hit.arxiv_id}: insert_many error: {e}")
+
+            # Mark abstract as ready
+            try:
+                abs_coll.data.update(uuid=_abs_uuid(hit.arxiv_id), properties={"fulltext_ready": True})
+            except Exception:
+                # ignore if update fails (object might be missing or permissions)
+                pass
+
+        result: Dict = {"processed": processed, "inserted_sections": inserted, "errors": errors}
+        if collect_sections:
+            # flatten for convenience, also include grouped
+            flat: List[Dict] = []
+            for _, items in collected.items():
+                flat.extend(items)
+            result["sections_flat"] = flat
+            result["sections_by_paper"] = dict(collected)
+        return result
+    finally:
+        client.close()
