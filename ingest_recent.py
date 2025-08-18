@@ -3,8 +3,8 @@ from __future__ import annotations
 import argparse
 import json
 
-from app.settings import get_settings
-from app.ingest_abstracts import ingest_recent_abstracts
+from application.settings import get_settings
+from application.ingest_abstracts import ingest_recent_abstracts
 
 
 def main():

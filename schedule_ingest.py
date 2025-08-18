@@ -9,8 +9,8 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from app.settings import get_settings
-from app.ingest_abstracts import ingest_recent_abstracts
+from application.settings import get_settings
+from application.ingest_abstracts import ingest_recent_abstracts
 
 
 def run_ingest(days_override: int | None = None, categories: str | None = None, sort: str | None = None):
