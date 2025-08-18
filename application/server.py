@@ -9,6 +9,9 @@ from application.query_pipeline import (
     hybrid_search_abstracts,
     cache_sections_for_top_abstracts,
     hybrid_search_sections,
+    expand_queries_via_prompts,
+    hybrid_search_abstracts_multi,
+    hybrid_search_sections_multi,
 )
 
 
@@ -20,7 +23,11 @@ class QueryRequest(BaseModel):
     n: int = Field(30, ge=1, le=100, description="How many abstracts to retrieve")
     m: int = Field(8, ge=1, le=50, description="How many top abstracts to section-cache")
     alpha: float = Field(0.5, ge=0.0, le=1.0, description="Hybrid weight: vector vs BM25")
-    fusion: str = Field("relative", description="Fusion type: relative|ranked")
+    fusion: str = Field("ranked", description="Fusion type: relative|ranked")
+    # Multi-query expansion controls
+    expand_queries: bool = Field(True, description="Run query expansion prompts and fuse results")
+    max_expanded_queries: int = Field(20, ge=1, le=100, description="Cap on number of expanded queries to keep")
+    cross_fusion: str = Field("ranked", description="Cross-query fusion type: relative|ranked")
     include_sections: bool = Field(False, description="Include parsed section chunks in the response")
     sections_per_paper: int = Field(0, ge=0, le=200, description="Max chunks to include per paper when include_sections is true; 0 means no limit")
     # Section-level retrieval params
@@ -28,6 +35,7 @@ class QueryRequest(BaseModel):
     section_fusion: str = Field("relative", description="Section fusion: relative|ranked")
     section_limit: int = Field(20, ge=1, le=100, description="How many section chunks to retrieve before final top-k")
     k: int = Field(8, ge=1, le=50, description="How many top chunks to return")
+    parse_mode: str = Field("html", description="Parsing mode for papers: html|latex")
 
 
 class AbstractOut(BaseModel):
@@ -45,6 +53,7 @@ class QueryResponse(BaseModel):
     errors: list[str]
     sections: list[dict] | None = None
     top_chunks: list[dict] | None = None
+    expanded_queries: list[str] | None = None
 
 
 @app.get("/health")
@@ -57,14 +66,36 @@ def post_query(req: QueryRequest):
     logger = logging.getLogger(__name__)
     settings = get_settings()
 
+    # Build queries: original + expansions (optional)
+    queries = [req.query]
+    expanded: list[str] = []
+    if req.expand_queries:
+        try:
+            expanded = expand_queries_via_prompts(settings, req.query, max_total=req.max_expanded_queries)
+            for q in expanded:
+                if q not in queries:
+                    queries.append(q)
+        except Exception:
+            expanded = []
+    # Abstract-level retrieval across all queries with cross-query fusion
     try:
-        hits = hybrid_search_abstracts(
-            settings,
-            req.query,
-            limit=req.n,
-            alpha=req.alpha,
-            fusion="ranked" if req.fusion == "ranked" else "relative",
-        )
+        if len(queries) == 1:
+            hits = hybrid_search_abstracts(
+                settings,
+                queries[0],
+                limit=req.n,
+                alpha=req.alpha,
+                fusion="ranked" if req.fusion == "ranked" else "relative",
+            )
+        else:
+            hits = hybrid_search_abstracts_multi(
+                settings,
+                queries,
+                limit_per_query=req.n,
+                alpha=req.alpha,
+                fusion=("ranked" if req.fusion == "ranked" else "relative"),
+                cross_fusion=("ranked" if req.cross_fusion == "ranked" else "relative"),
+            )
     except Exception as e:
         logging.exception("hybrid search failed")
         raise HTTPException(status_code=500, detail=f"hybrid search failed: {e}")
@@ -76,6 +107,7 @@ def post_query(req: QueryRequest):
             top_m=req.m,
             collect_sections=req.include_sections,
             max_collect_per_paper=(None if req.sections_per_paper == 0 else req.sections_per_paper),
+            parse_mode=("latex" if req.parse_mode == "latex" else "html"),
         )
     except Exception as e:
         logging.exception("section caching failed")
@@ -84,14 +116,25 @@ def post_query(req: QueryRequest):
     # Section-level retrieval over cached sections filtered to top-m abstracts
     try:
         top_ids = [h.arxiv_id for h in hits[: req.m]]
-        sect_hits = hybrid_search_sections(
-            settings,
-            req.query,
-            arxiv_ids=top_ids,
-            limit=req.section_limit,
-            alpha=req.section_alpha,
-            fusion=("ranked" if req.section_fusion == "ranked" else "relative"),
-        )
+        if len(queries) == 1:
+            sect_hits = hybrid_search_sections(
+                settings,
+                queries[0],
+                arxiv_ids=top_ids,
+                limit=req.section_limit,
+                alpha=req.section_alpha,
+                fusion=("ranked" if req.section_fusion == "ranked" else "relative"),
+            )
+        else:
+            sect_hits = hybrid_search_sections_multi(
+                settings,
+                queries,
+                arxiv_ids=top_ids,
+                limit_per_query=req.section_limit,
+                alpha=req.section_alpha,
+                fusion=("ranked" if req.section_fusion == "ranked" else "relative"),
+                cross_fusion=("ranked" if req.cross_fusion == "ranked" else "relative"),
+            )
         # keep top-k
         top_k = max(1, min(req.k, len(sect_hits)))
         top_chunks = [
@@ -124,6 +167,8 @@ def post_query(req: QueryRequest):
     if req.include_sections:
         resp.sections = cache_res.get("sections_flat", [])
     resp.top_chunks = top_chunks
+    if req.expand_queries:
+        resp.expanded_queries = expanded
     return resp
 
 if __name__ == "__main__":

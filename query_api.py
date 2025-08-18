@@ -43,6 +43,14 @@ def main() -> None:
     parser.add_argument("--section-limit", type=int, default=20, help="How many section chunks to retrieve before top-k")
     parser.add_argument("--k", type=int, default=8, help="How many top chunks to return")
     parser.add_argument("--parse", choices=["html", "latex"], default="html", help="Parsing mode for papers")
+    parser.add_argument("--no-expand", action="store_true", help="Disable query expansion prompts")
+    parser.add_argument("--max-expanded-queries", type=int, default=20, help="Cap on expanded queries")
+    parser.add_argument(
+        "--cross-fusion",
+        choices=["relative", "ranked"],
+        default="ranked",
+        help="Fusion across query variants: relative (score sum) or ranked (RRF)",
+    )
 
     args = parser.parse_args()
 
@@ -53,6 +61,9 @@ def main() -> None:
         "alpha": args.alpha,
         "fusion": args.fusion,
     }
+    payload["expand_queries"] = (not args.no_expand)
+    payload["max_expanded_queries"] = args.max_expanded_queries
+    payload["cross_fusion"] = args.cross_fusion
     if args.include_sections:
         payload["include_sections"] = True
         payload["sections_per_paper"] = args.sections_per_paper

@@ -21,6 +21,10 @@ from application.embeddings import get_embedding_model
 from langchain_weaviate.vectorstores import WeaviateVectorStore
 from application.latex_parser import fetch_and_parse_latex_sections
 from application.pdf_parser import fetch_and_parse_pdf_sections
+from application.rewrite_promptset import prompts as EXPANSION_PROMPTS
+
+from langchain_openai import ChatOpenAI
+import re as _re
 
 
 def _abs_uuid(arxiv_id: str) -> str:
@@ -50,6 +54,64 @@ class SectionHit:
     version: str
     score: float | None
     html_url: str
+
+
+# ----------------------
+# Query expansion
+# ----------------------
+
+_QUESTION_TAG_RE = _re.compile(r"<question_(\d+)[^>]*>(.*?)</question_\1>", _re.IGNORECASE | _re.DOTALL)
+
+
+def _parse_questions_from_xml(text: str) -> List[str]:
+    if not text:
+        return []
+    out = []
+    for _, body in _QUESTION_TAG_RE.findall(text):
+        q = (body or "").strip()
+        if q:
+            out.append(q)
+    return out
+
+
+def expand_queries_via_prompts(settings: Settings, query: str, *, max_total: int | None = None) -> List[str]:
+    """Run all prompts to produce query expansions.
+
+    Returns a deduplicated list of expanded queries (excluding the original).
+    If OpenAI is not configured or any error occurs, returns an empty list.
+    """
+    if not settings.openai_api_key:
+        return []
+    try:
+        llm = ChatOpenAI(
+            model=settings.openai_chat_model,
+            temperature=settings.openai_chat_temperature,
+            max_tokens=settings.openai_chat_max_tokens,
+            api_key=settings.openai_api_key,
+        )
+    except Exception:
+        return []
+
+    seen = set()
+    expanded: List[str] = []
+    for p in EXPANSION_PROMPTS:
+        try:
+            prompt_text = p.format(query=query)
+        except Exception:
+            prompt_text = str(p)
+        try:
+            resp = llm.invoke(prompt_text)
+            content = getattr(resp, "content", "")
+            for q in _parse_questions_from_xml(content):
+                if q not in seen:
+                    seen.add(q)
+                    expanded.append(q)
+                    if max_total is not None and len(expanded) >= max_total:
+                        return expanded
+        except Exception:
+            # Skip failures per prompt, continue others
+            continue
+    return expanded
 
 
 def hybrid_search_abstracts(
@@ -105,6 +167,41 @@ def hybrid_search_abstracts(
             client.close()
         except Exception:
             logger.exception("Failed to close Weaviate client in hybrid_search_abstracts")
+
+
+def _rrf_fusion_ranks(ranks: List[int], k: int = 60) -> float:
+    return sum(1.0 / (k + r) for r in ranks)
+
+
+def fuse_abstract_hits_across_queries(
+    per_query: List[List[AbstractHit]], method: Literal["ranked", "relative"] = "ranked"
+) -> List[AbstractHit]:
+    """Fuse abstract hits across query variations.
+
+    - ranked: Reciprocal Rank Fusion across queries
+    - relative: sum of available scores across queries
+    """
+    # Map arxiv_id -> collected (hit prototype, list of (rank, score))
+    store: Dict[str, Tuple[AbstractHit, List[Tuple[int, float]]]] = {}
+    for hits in per_query:
+        for idx, h in enumerate(hits):
+            if h.arxiv_id not in store:
+                store[h.arxiv_id] = (h, [])
+            store[h.arxiv_id][1].append((idx + 1, float(h.score or 0.0)))
+
+    items: List[Tuple[float, AbstractHit]] = []
+    if method == "ranked":
+        for proto, lst in store.values():
+            ranks = [r for (r, _) in lst]
+            score = _rrf_fusion_ranks(ranks)
+            items.append((score, proto))
+    else:
+        for proto, lst in store.values():
+            score = sum(s for (_, s) in lst)
+            items.append((score, proto))
+
+    items.sort(key=lambda x: x[0], reverse=True)
+    return [h for (_, h) in items]
 
 
 def hybrid_search_sections(
@@ -166,6 +263,90 @@ def hybrid_search_sections(
             client.close()
         except Exception:
             logger.exception("Failed to close Weaviate client in hybrid_search_sections")
+
+
+def fuse_section_hits_across_queries(
+    per_query: List[List[SectionHit]], method: Literal["ranked", "relative"] = "ranked"
+) -> List[SectionHit]:
+    """Fuse section hits across query variations using RRF or score sum.
+
+    Deduplicate by (arxiv_id, html_anchor, version).
+    """
+    key_map: Dict[Tuple[str, str, str], Tuple[SectionHit, List[Tuple[int, float]]]] = {}
+    for hits in per_query:
+        for idx, h in enumerate(hits):
+            key = (h.arxiv_id, h.html_anchor, h.version)
+            if key not in key_map:
+                key_map[key] = (h, [])
+            key_map[key][1].append((idx + 1, float(h.score or 0.0)))
+
+    items: List[Tuple[float, SectionHit]] = []
+    if method == "ranked":
+        for proto, lst in key_map.values():
+            ranks = [r for (r, _) in lst]
+            score = _rrf_fusion_ranks(ranks)
+            items.append((score, proto))
+    else:
+        for proto, lst in key_map.values():
+            score = sum(s for (_, s) in lst)
+            items.append((score, proto))
+
+    items.sort(key=lambda x: x[0], reverse=True)
+    return [h for (_, h) in items]
+
+
+def hybrid_search_abstracts_multi(
+    settings: Settings,
+    queries: List[str],
+    *,
+    limit_per_query: int = 30,
+    alpha: float = 0.5,
+    fusion: Literal["relative", "ranked"] = "relative",
+    cross_fusion: Literal["relative", "ranked"] = "ranked",
+) -> List[AbstractHit]:
+    per_query_hits: List[List[AbstractHit]] = []
+    for q in queries:
+        try:
+            hits = hybrid_search_abstracts(
+                settings,
+                q,
+                limit=limit_per_query,
+                alpha=alpha,
+                fusion=fusion,
+            )
+        except Exception:
+            hits = []
+        per_query_hits.append(hits)
+    fused = fuse_abstract_hits_across_queries(per_query_hits, method=cross_fusion)
+    return fused
+
+
+def hybrid_search_sections_multi(
+    settings: Settings,
+    queries: List[str],
+    *,
+    arxiv_ids: List[str],
+    limit_per_query: int = 20,
+    alpha: float = 0.5,
+    fusion: Literal["relative", "ranked"] = "relative",
+    cross_fusion: Literal["relative", "ranked"] = "ranked",
+) -> List[SectionHit]:
+    per_query_hits: List[List[SectionHit]] = []
+    for q in queries:
+        try:
+            hits = hybrid_search_sections(
+                settings,
+                q,
+                arxiv_ids=arxiv_ids,
+                limit=limit_per_query,
+                alpha=alpha,
+                fusion=fusion,
+            )
+        except Exception:
+            hits = []
+        per_query_hits.append(hits)
+    fused = fuse_section_hits_across_queries(per_query_hits, method=cross_fusion)
+    return fused
 
 
 def _extract_sections(html: str) -> List[Tuple[str, str, str]]:

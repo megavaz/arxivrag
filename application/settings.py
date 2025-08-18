@@ -12,6 +12,9 @@ class Settings(BaseSettings):
 
     # OpenAI
     openai_api_key: Optional[str] = Field(default=None, alias="OPENAI_API_KEY")
+    openai_chat_model: str = Field(default="gpt-5-mini", alias="OPENAI_CHAT_MODEL")
+    openai_chat_temperature: float = Field(default=0.2, alias="OPENAI_TEMPERATURE")
+    openai_chat_max_tokens: int = Field(default=10000, alias="OPENAI_MAX_TOKENS")
 
     # Weaviate
     weaviate_url: str = Field(default="http://localhost:8080", alias="WEAVIATE_URL")
