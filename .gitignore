@@ -1,3 +1,5 @@
 RAG/
 *pyc
 .env
+jobs/
+.vscode/

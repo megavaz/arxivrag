@@ -51,6 +51,9 @@ def main() -> None:
         default="ranked",
         help="Fusion across query variants: relative (score sum) or ranked (RRF)",
     )
+    parser.add_argument("--no-answer", action="store_true", help="Disable answer generation; return hits only")
+    parser.add_argument("--async", dest="async_mode", action="store_true", help="Use async API and poll progress")
+    parser.add_argument("--progress-interval", type=float, default=1.5, help="Polling interval seconds for progress")
 
     args = parser.parse_args()
 
@@ -72,24 +75,90 @@ def main() -> None:
     payload["section_limit"] = args.section_limit
     payload["k"] = args.k
     payload["parse_mode"] = args.parse
+    payload["return_answer"] = (not args.no_answer)
 
-    try:
-        resp = requests.post(args.url, json=payload, timeout=args.timeout)
-    except Exception as e:
-        print(f"Request failed: {e}", file=sys.stderr)
-        sys.exit(2)
+    if not args.async_mode:
+        try:
+            resp = requests.post(args.url, json=payload, timeout=args.timeout)
+        except Exception as e:
+            print(f"Request failed: {e}", file=sys.stderr)
+            sys.exit(2)
 
-    if not resp.ok:
-        print(f"Error {resp.status_code}: {resp.text}", file=sys.stderr)
-        sys.exit(1)
+        if not resp.ok:
+            print(f"Error {resp.status_code}: {resp.text}", file=sys.stderr)
+            sys.exit(1)
 
-    try:
-        data = resp.json()
-    except Exception:
-        print(resp.text)
+        try:
+            data = resp.json()
+        except Exception:
+            print(resp.text)
+            return
+
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print("\n\n=== Final Response ===")
+        if "answer" in data and data["answer"]:
+            print(data["answer"])
+        else:
+            print("No answer generated; check top chunks for details.")
         return
 
+    # Async mode: derive base and use /query_async with status polling
+    from urllib.parse import urljoin
+    base_url = args.url.rsplit("/", 1)[0] + "/"
+    url_query_async = urljoin(base_url, "query_async")
+    url_status = urljoin(base_url, "query_status/")
+    url_result = urljoin(base_url, "query_result/")
+
+    try:
+        r = requests.post(url_query_async, json=payload, timeout=args.timeout)
+    except Exception as e:
+        print(f"Failed to start async job: {e}", file=sys.stderr)
+        sys.exit(2)
+    if not r.ok:
+        print(f"Error starting job {r.status_code}: {r.text}", file=sys.stderr)
+        sys.exit(1)
+    job = r.json()
+    job_id = job.get("job_id")
+    if not job_id:
+        print("No job_id returned", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Started job {job_id}. Polling progress...", flush=True)
+    import time as _time
+    last_stage = None
+    last_percent = None
+    try:
+        while True:
+            s = requests.get(url_status + job_id, timeout=max(5, int(args.progress_interval) + 2))
+            if s.ok:
+                status = s.json()
+                stage = status.get("stage")
+                percent = status.get("percent")
+                stat = status.get("status")
+                if stage and (stage != last_stage or percent != last_percent):
+                    pct = int(percent * 100) if isinstance(percent, (int, float)) else 0
+                    print(f"- {stage} ({pct}%)")
+                    last_stage = stage
+                    last_percent = percent
+                if stat in ("done", "error"):
+                    break
+            _time.sleep(args.progress_interval)
+    except KeyboardInterrupt:
+        print("Interrupted", file=sys.stderr)
+        sys.exit(130)
+
+    res = requests.get(url_result + job_id, timeout=args.timeout)
+    if not res.ok:
+        print(f"Error fetching result {res.status_code}: {res.text}", file=sys.stderr)
+        sys.exit(1)
+    data = res.json()
+    if data.get("status") != "done":
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        sys.exit(1 if data.get("status") == "error" else 0)
     print(json.dumps(data, indent=2, ensure_ascii=False))
+    if data.get("result", {}).get("answer"):
+        print("\n\n=== Final Response ===")
+        print(data["result"]["answer"])
 
 
 if __name__ == "__main__":

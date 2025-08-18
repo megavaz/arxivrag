@@ -92,25 +92,35 @@ def expand_queries_via_prompts(settings: Settings, query: str, *, max_total: int
     except Exception:
         return []
 
-    seen = set()
-    expanded: List[str] = []
+    # Prepare all prompts and run as a batch for concurrency
+    prompt_texts: List[str] = []
     for p in EXPANSION_PROMPTS:
         try:
-            prompt_text = p.format(query=query)
+            prompt_texts.append(p.format(query=query))
         except Exception:
-            prompt_text = str(p)
-        try:
-            resp = llm.invoke(prompt_text)
-            content = getattr(resp, "content", "")
-            for q in _parse_questions_from_xml(content):
-                if q not in seen:
-                    seen.add(q)
-                    expanded.append(q)
-                    if max_total is not None and len(expanded) >= max_total:
-                        return expanded
-        except Exception:
-            # Skip failures per prompt, continue others
-            continue
+            prompt_texts.append(str(p))
+
+    try:
+        results = llm.batch(prompt_texts, config={"max_concurrency": settings.openai_max_concurrency})
+    except Exception:
+        # Fall back to sequential invocation if batch fails
+        results = []
+        for t in prompt_texts:
+            try:
+                results.append(llm.invoke(t))
+            except Exception:
+                results.append(type("_R", (), {"content": ""})())  # dummy with empty content
+
+    seen = set()
+    expanded: List[str] = []
+    for r in results:
+        content = getattr(r, "content", "")
+        for q in _parse_questions_from_xml(content):
+            if q not in seen:
+                seen.add(q)
+                expanded.append(q)
+                if max_total is not None and len(expanded) >= max_total:
+                    return expanded
     return expanded
 
 
@@ -304,21 +314,50 @@ def hybrid_search_abstracts_multi(
     fusion: Literal["relative", "ranked"] = "relative",
     cross_fusion: Literal["relative", "ranked"] = "ranked",
 ) -> List[AbstractHit]:
-    per_query_hits: List[List[AbstractHit]] = []
-    for q in queries:
+    logger = logging.getLogger(__name__)
+    client = get_client(settings)
+    try:
+        ensure_collections(client)
+        abstracts = client.collections.get(ABSTRACT_COLLECTION)
+        embedding = get_embedding_model(settings.openai_api_key)
+        # Batch-embed query variants
+        query_vecs = embedding.embed_documents(queries) if queries else []
+        fusion_type = HybridFusion.RELATIVE_SCORE if fusion == "relative" else HybridFusion.RANKED
+        per_query_hits: List[List[AbstractHit]] = []
+        for q, qv in zip(queries, query_vecs):
+            try:
+                res = abstracts.query.hybrid(
+                    query=q,
+                    alpha=alpha,
+                    vector=qv,
+                    limit=limit_per_query,
+                    query_properties=["title", "abstract"],
+                    fusion_type=fusion_type,
+                    return_metadata=MetadataQuery(score=True),
+                    return_properties=["arxiv_id", "title", "html_url", "version"],
+                )
+                hits: List[AbstractHit] = []
+                for obj in res.objects:
+                    props = obj.properties or {}
+                    hits.append(
+                        AbstractHit(
+                            arxiv_id=str(props.get("arxiv_id", "")),
+                            title=str(props.get("title", "")),
+                            html_url=str(props.get("html_url", "")),
+                            version=str(props.get("version", "")),
+                            score=getattr(obj.metadata, "score", None),
+                        )
+                    )
+                per_query_hits.append(hits)
+            except Exception:
+                per_query_hits.append([])
+        fused = fuse_abstract_hits_across_queries(per_query_hits, method=cross_fusion)
+        return fused
+    finally:
         try:
-            hits = hybrid_search_abstracts(
-                settings,
-                q,
-                limit=limit_per_query,
-                alpha=alpha,
-                fusion=fusion,
-            )
+            client.close()
         except Exception:
-            hits = []
-        per_query_hits.append(hits)
-    fused = fuse_abstract_hits_across_queries(per_query_hits, method=cross_fusion)
-    return fused
+            logger.exception("Failed to close Weaviate client in hybrid_search_abstracts_multi")
 
 
 def hybrid_search_sections_multi(
@@ -331,22 +370,55 @@ def hybrid_search_sections_multi(
     fusion: Literal["relative", "ranked"] = "relative",
     cross_fusion: Literal["relative", "ranked"] = "ranked",
 ) -> List[SectionHit]:
-    per_query_hits: List[List[SectionHit]] = []
-    for q in queries:
+    logger = logging.getLogger(__name__)
+    client = get_client(settings)
+    try:
+        ensure_collections(client)
+        sections = client.collections.get(SECTION_COLLECTION)
+        embedding = get_embedding_model(settings.openai_api_key)
+        query_vecs = embedding.embed_documents(queries) if queries else []
+        fusion_type = HybridFusion.RELATIVE_SCORE if fusion == "relative" else HybridFusion.RANKED
+        filt = Filter.by_property("arxiv_id").contains_any(arxiv_ids)
+        per_query_hits: List[List[SectionHit]] = []
+        for q, qv in zip(queries, query_vecs):
+            try:
+                res = sections.query.hybrid(
+                    query=q,
+                    alpha=alpha,
+                    vector=qv,
+                    query_properties=["text", "section_path"],
+                    fusion_type=fusion_type,
+                    filters=filt,
+                    limit=limit_per_query,
+                    return_metadata=MetadataQuery(score=True),
+                    return_properties=["arxiv_id", "section_path", "html_anchor", "text", "version"],
+                )
+                hits: List[SectionHit] = []
+                for obj in res.objects:
+                    p = obj.properties or {}
+                    aid = str(p.get("arxiv_id", ""))
+                    version = str(p.get("version", ""))
+                    hits.append(
+                        SectionHit(
+                            arxiv_id=aid,
+                            section_path=str(p.get("section_path", "")),
+                            html_anchor=str(p.get("html_anchor", "")),
+                            text=str(p.get("text", "")),
+                            version=version,
+                            score=getattr(obj.metadata, "score", None),
+                            html_url=f"https://arxiv.org/html/{aid}",
+                        )
+                    )
+                per_query_hits.append(hits)
+            except Exception:
+                per_query_hits.append([])
+        fused = fuse_section_hits_across_queries(per_query_hits, method=cross_fusion)
+        return fused
+    finally:
         try:
-            hits = hybrid_search_sections(
-                settings,
-                q,
-                arxiv_ids=arxiv_ids,
-                limit=limit_per_query,
-                alpha=alpha,
-                fusion=fusion,
-            )
+            client.close()
         except Exception:
-            hits = []
-        per_query_hits.append(hits)
-    fused = fuse_section_hits_across_queries(per_query_hits, method=cross_fusion)
-    return fused
+            logger.exception("Failed to close Weaviate client in hybrid_search_sections_multi")
 
 
 def _extract_sections(html: str) -> List[Tuple[str, str, str]]:
@@ -673,34 +745,33 @@ def cache_sections_for_top_abstracts(
                             )
 
             if texts:
-                # Batch-embed documents and insert with vectors in one go
-                # Embed in moderate batches to respect rate limits
-                batch_size = 64
-                for i in range(0, len(texts), batch_size):
-                    chunk_texts = texts[i : i + batch_size]
-                    chunk_metas = metas[i : i + batch_size]
-                    chunk_ids = ids[i : i + batch_size]
-                    try:
-                        vectors = embedding.embed_documents(chunk_texts)
-                    except Exception as e:
-                        logger.exception("Embedding error for %s", hit.arxiv_id)
-                        errors.append(f"{hit.arxiv_id}: embedding error: {e}")
-                        continue
+                # Single batched embed call; LangChain handles internal chunking.
+                try:
+                    vectors_all = embedding.embed_documents(texts)
+                except Exception as e:
+                    logger.exception("Embedding error for %s", hit.arxiv_id)
+                    errors.append(f"{hit.arxiv_id}: embedding error: {e}")
+                    vectors_all = []
 
+                if vectors_all and len(vectors_all) == len(texts):
                     from weaviate.collections.classes.data import DataObject
 
-                    objects = []
-                    for t, m, uid, vec in zip(chunk_texts, chunk_metas, chunk_ids, vectors):
+                    # Build all objects, then insert in moderate chunks to Weaviate
+                    all_objects = []
+                    for t, m, uid, vec in zip(texts, metas, ids, vectors_all):
                         props = dict(m)
                         props["text"] = t
-                        objects.append(DataObject(properties=props, uuid=uid, vector=vec))
+                        all_objects.append(DataObject(properties=props, uuid=uid, vector=vec))
 
-                    try:
-                        section_coll.data.insert_many(objects)
-                        inserted += len(objects)
-                    except Exception as e:
-                        logger.exception("insert_many error for %s", hit.arxiv_id)
-                        errors.append(f"{hit.arxiv_id}: insert_many error: {e}")
+                    insert_batch = 200
+                    for j in range(0, len(all_objects), insert_batch):
+                        objects = all_objects[j : j + insert_batch]
+                        try:
+                            section_coll.data.insert_many(objects)
+                            inserted += len(objects)
+                        except Exception as e:
+                            logger.exception("insert_many error for %s", hit.arxiv_id)
+                            errors.append(f"{hit.arxiv_id}: insert_many error: {e}")
 
             # Mark abstract as ready (use actual stored UUID)
             try:
