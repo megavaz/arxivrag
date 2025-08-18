@@ -67,7 +67,17 @@ High-level flow:
 
 - Python 3.10+
 - Weaviate 1.24+ (or Weaviate Cloud Service)
-  - Local (Docker) example: `docker run -p 8080:8080 -p 50051:50051 semitechnologies/weaviate:1.24.6` with `--enable-module text2vec-openai=false`
+  - Local (Docker) quick start (persistent volume + gRPC enabled):
+
+    ```bash
+    docker run -d \
+      -p 8080:8080 \
+      -p 50051:50051 \
+      -v $HOME/weaviate_data:/var/lib/weaviate \
+      --name weaviate \
+      cr.weaviate.io/semitechnologies/weaviate:1.32.3
+    ```
+
   - Ensure gRPC is exposed on 50051 for the v4 client
 - OpenAI API key (for embeddings + chat)
 
@@ -79,6 +89,9 @@ High-level flow:
 
 ```
 pip install -r requirements.txt
+
+# Important: install langchain-weaviate separately
+pip install -Uqq langchain-weaviate
 ```
 
 2) Configure environment (.env)
@@ -262,4 +275,3 @@ Batching & Concurrency
 - Keep your `OPENAI_API_KEY` and `TELEGRAM_BOT_TOKEN` secret; do not commit `.env`
 - Consider rate-limiting user access via the bot if exposing broadly
 - For production, deploy the API with a proper ASGI server and reverse proxy; secure Weaviate
-
